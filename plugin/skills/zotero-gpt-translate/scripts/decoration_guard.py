@@ -21,8 +21,8 @@ def detect(page, api):
                          for si, sp in enumerate(line['spans']) for c in sp['chars']]
                 lines.append(chars)
         result = []
-        for drawing in page.get_drawings():
-            for op in drawing['items']:
+        for drawing_index, drawing in enumerate(page.get_drawings()):
+            for op_index, op in enumerate(drawing['items']):
                 if op[0] == 'l':
                     a, b = op[1:3]
                     if abs(a.y-b.y) > .1: continue
@@ -41,13 +41,22 @@ def detect(page, api):
                     if selected and abs(selected[0][2]['bbox'][0]-x0)<1.5 and abs(selected[-1][2]['bbox'][2]-x1)<1.5:
                         matches.append(selected)
                 if not matches: continue  # e.g. a table rule extending beyond its text
-                if len(matches)!=1 or len(drawing['items'])!=1:
-                    raise ValueError('下划线与复合图形无法安全分离，需人工核实。')
+                if len(matches)!=1:
+                    continue  # Ambiguous geometry is not evidence of text emphasis.
+                if drawing.get('layer') or drawing.get('closePath') or (op[0]=='l' and drawing.get('fill') is not None):
+                    continue  # Closed/filled contours are diagram structure, not loose rules.
+                if op[0]=='l' and any(other[0]=='l' and any(abs(pt.x-end.x)<.1 and abs(pt.y-end.y)<.1
+                        for pt in other[1:3] for end in op[1:3])
+                        for n,other in enumerate(drawing['items']) if n!=op_index):
+                    continue  # Connected grid/diagram edges must remain native.
+                if abs(matches[0][0][2]['origin'][1] - matches[0][-1][2]['origin'][1]) > .5:
+                    continue
                 selected=matches[0]
                 result.append({'id':f'u{len(result)+1}', 'text':''.join(c['c'] for _,_,c in selected),
                                'source_ids':list(dict.fromkeys(key for key,_,c in selected if c['c'].strip())),
                                'bbox':[x0,y-.02,x1,y+.02], 'color':list(drawing.get('color') or drawing.get('fill') or (0,0,0)),
-                               'width':max(.2,drawing.get('width') or .4), 'signature':signature(drawing)})
+                               'width':max(.2,drawing.get('width') or .4), 'signature':signature(drawing),
+                               'drawing_index':drawing_index, 'op_index':op_index})
         # Underline annotations also carry old coordinates. Fail closed until mapped.
         if any(a.type[0] == f.PDF_ANNOT_UNDERLINE for a in (page.annots() or [])):
             raise ValueError('原页含下划线批注，需先核实并迁移批注文字范围，不能保留旧坐标。')
@@ -82,18 +91,61 @@ def checked(page, items, api):
     return affected
 
 
-def remove(page, affected, api):
-    if not affected: return
-    f=api.fitz
-    before=Counter(signature(d) for d in page.get_drawings())
-    text=page.get_text(); images=page.get_images(full=True)
+def _remove_paths(page, affected, api):
+    f=api.fitz;drawings=page.get_drawings();groups={}
     for u in affected:
-        r=f.Rect(u['bbox']); x=(r.x0+r.x1)/2; y=(r.y0+r.y1)/2
+        index=u['drawing_index']
+        if index>=len(drawings) or signature(drawings[index])!=u['signature']:
+            raise ValueError('原页路径已变化，需重新识别下划线。')
+        groups.setdefault(index,set()).add(u['op_index'])
+    for u in affected:
+        r=f.Rect(u['bbox']);x=(r.x0+r.x1)/2;y=(r.y0+r.y1)/2
         page.add_redact_annot((x-.01,y-.01,x+.01,y+.01),fill=False,cross_out=False)
     page.apply_redactions(images=0,graphics=2,text=1)
-    expected=before-Counter(u['signature'] for u in affected)
-    if Counter(signature(d) for d in page.get_drawings())!=expected or page.get_text()!=text or page.get_images(full=True)!=images:
-        raise ValueError('下划线移除影响了其他图形或文字，停止生成。')
+    # MuPDF removes intersecting subpaths while keeping independent subpaths
+    # in the same paint operation. Check the residual operations and all styles,
+    # rather than assuming an entire compound drawing must disappear.
+    def operations(paths, exclusions=None):
+        result=Counter()
+        for n,d in enumerate(paths):
+            style=tuple((key,repr(d.get(key))) for key in ('type','color','fill','width','lineCap','lineJoin','dashes','closePath','even_odd','stroke_opacity','fill_opacity','layer'))
+            for k,op in enumerate(d['items']):
+                if exclusions and k in exclusions.get(n,set()):continue
+                result[(repr(op),style)]+=1
+        return result
+    if operations(page.get_drawings())!=operations(drawings,groups):
+        raise ValueError('下划线处理触及其他路径，停止以免误删图形。')
+
+
+def remove(page, affected, api):
+    if not affected:return
+    f=api.fitz;text=page.get_text('rawdict');images=page.get_images(full=True)
+    # Verify on a disposable copy before touching the actual output page.
+    with f.open(stream=page.parent.tobytes(),filetype='pdf') as scratch:
+        candidate=scratch[page.number]
+        before=candidate.get_pixmap(matrix=f.Matrix(2,2),alpha=True)
+        _remove_paths(candidate,affected,api)
+        after=candidate.get_pixmap(matrix=f.Matrix(2,2),alpha=True)
+        if candidate.get_text('rawdict')!=text or candidate.get_images(full=True)!=images:
+            raise ValueError('下划线处理改变了原文字形或图片，停止生成。')
+        if (before.width,before.height,before.n)!=(after.width,after.height,after.n):
+            raise ValueError('下划线处理改变页面几何。')
+        # Differences are allowed only within the removed stroke, including AA fringe.
+        masks=[]
+        for u in affected:
+            rect=f.Rect(u['bbox']);rect=rect+(-u['width']/2-1,-u['width']/2-1,u['width']/2+1,u['width']/2+1)
+            rect=rect*page.rotation_matrix*f.Matrix(2,2)
+            masks.append(rect)
+        a,b=before.samples,after.samples;stride=before.stride;channels=before.n
+        for y in range(before.height):
+            if a[y*stride:(y+1)*stride]==b[y*stride:(y+1)*stride]:continue
+            for x in range(before.width):
+                pos=y*stride+x*channels
+                if a[pos:pos+channels]!=b[pos:pos+channels] and not any(r.x0<=x<=r.x1 and r.y0<=y<=r.y1 for r in masks):
+                    raise ValueError('复合路径重建改变了下划线之外的像素，停止生成。')
+    _remove_paths(page,affected,api)
+    if page.get_text('rawdict')!=text or page.get_images(full=True)!=images:
+        raise ValueError('下划线处理影响了其他文字或图片，停止生成。')
 
 
 def markup(item, run_links, api):
