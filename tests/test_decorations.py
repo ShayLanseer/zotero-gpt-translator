@@ -26,6 +26,54 @@ class Decorations(unittest.TestCase):
                 self.assertEqual(len(out[0].get_links()),1)
                 self.assertTrue(all(abs(line['rect'].y0-81.5)>.1 for line in out[0].get_drawings()))
 
+    def test_compound_path_keeps_other_lines_curves_and_pixels(self):
+        d=fitz.open();p=d.new_page()
+        p.insert_text((40,80),'Underlined heading.',fontsize=11)
+        x=40+fitz.get_text_length('Underlined heading.',fontsize=11)
+        shape=p.new_shape();shape.draw_line((40,81.5),(x,81.5))
+        shape.draw_line((250,200),(400,200));shape.draw_bezier((250,220),(280,170),(350,260),(400,220))
+        shape.finish(color=(.2,.3,.7),width=.7,closePath=False);shape.commit()
+        self.assertEqual(len(p.get_drawings()),1)
+        before=p.get_pixmap(clip=fitz.Rect(240,160,410,270),matrix=fitz.Matrix(3,3)).samples
+        u=t.decoration_api('detect',p);self.assertEqual(len(u),1)
+        t.decoration_api('remove',p,u)
+        self.assertEqual(before,p.get_pixmap(clip=fitz.Rect(240,160,410,270),matrix=fitz.Matrix(3,3)).samples)
+        self.assertIn('Underlined heading.',p.get_text());self.assertEqual(len(p.get_drawings()[0]['items']),2)
+        d.close()
+
+    def test_connected_grid_edge_is_not_a_text_underline(self):
+        d=fitz.open();p=d.new_page();p.insert_text((40,80),'Table header',fontsize=11)
+        x=40+fitz.get_text_length('Table header',fontsize=11)
+        shape=p.new_shape();shape.draw_line((40,81.5),(x,81.5));shape.draw_line((x,81.5),(x,120))
+        shape.finish(closePath=False);shape.commit()
+        self.assertEqual(t.decoration_api('detect',p),[]);d.close()
+
+    def test_multiple_underlines_in_one_path_removed_together(self):
+        d=fitz.open();p=d.new_page();shape=p.new_shape()
+        for y,word in [(80,'First heading'),(120,'Second heading')]:
+            p.insert_text((40,y),word,fontsize=11)
+            shape.draw_line((40,y+1.5),(40+fitz.get_text_length(word,fontsize=11),y+1.5))
+        shape.draw_line((250,250),(400,250));shape.finish(closePath=False);shape.commit()
+        found=t.decoration_api('detect',p);self.assertEqual(len(found),2)
+        t.decoration_api('remove',p,found)
+        self.assertEqual(len(p.get_drawings()),1);self.assertEqual(len(p.get_drawings()[0]['items']),1)
+        self.assertEqual(p.get_drawings()[0]['rect'].y0,250);d.close()
+
+    def test_intersecting_foreign_graphic_stops_before_mutating_page(self):
+        d,p,_,_=self.fixture();x=(40+40+fitz.get_text_length('Underlined heading.',fontsize=11))/2;p.draw_line((x,60),(x,95))
+        before=p.get_pixmap().samples;found=t.decoration_api('detect',p)
+        with self.assertRaisesRegex(ValueError,'其他路径'):t.decoration_api('remove',p,found)
+        self.assertEqual(p.get_pixmap().samples,before);d.close()
+
+    def test_rotated_transparent_dashed_compound_preserves_style(self):
+        d=fitz.open();p=d.new_page();p.insert_text((40,80),'Heading',fontsize=11)
+        sh=p.new_shape();sh.draw_line((40,81.5),(40+fitz.get_text_length('Heading',fontsize=11),81.5))
+        sh.draw_line((250,200),(400,200));sh.finish(closePath=False,color=(1,0,0),dashes='[3 2] 0',stroke_opacity=.5,width=.8);sh.commit()
+        p.set_rotation(90);found=t.decoration_api('detect',p);self.assertEqual(len(found),1)
+        t.decoration_api('remove',p,found)
+        self.assertEqual(p.rotation,90);remaining=p.get_drawings()[0]
+        self.assertAlmostEqual(remaining['stroke_opacity'],.5);self.assertEqual(remaining['dashes'],'[ 3 2 ] 0');d.close()
+
     def fixture(self):
         d=fitz.open();p=d.new_page()
         p.insert_text((40,80),'Underlined heading. Other text.',fontsize=11)
